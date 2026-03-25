@@ -1,6 +1,16 @@
-from datetime import datetime
+from datetime import datetime, timezone
 from decimal import Decimal
-from typing import Dict, Any, List
+from typing import Dict, Any, Optional
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+
+def _safe_property_timezone(timezone_name: Optional[str]) -> ZoneInfo:
+    if not timezone_name:
+        return ZoneInfo("UTC")
+    try:
+        return ZoneInfo(timezone_name)
+    except ZoneInfoNotFoundError:
+        return ZoneInfo("UTC")
 
 async def calculate_monthly_revenue(property_id: str, month: int, year: int, db_session=None) -> Decimal:
     """
@@ -31,7 +41,12 @@ async def calculate_monthly_revenue(property_id: str, month: int, year: int, db_
     
     return Decimal('0') # Placeholder for now until DB connection is finalized
 
-async def calculate_total_revenue(property_id: str, tenant_id: str) -> Dict[str, Any]:
+async def calculate_total_revenue(
+    property_id: str,
+    tenant_id: str,
+    month: Optional[int] = None,
+    year: Optional[int] = None,
+) -> Dict[str, Any]:
     """
     Aggregates revenue from database.
     """
@@ -44,23 +59,78 @@ async def calculate_total_revenue(property_id: str, tenant_id: str) -> Dict[str,
         await db_pool.initialize()
         
         if db_pool.session_factory:
-            async with db_pool.get_session() as session:
+            session = await db_pool.get_session()
+            async with session:
                 # Use SQLAlchemy text for raw SQL
                 from sqlalchemy import text
+
+                property_context_query = text("""
+                    SELECT
+                        p.timezone AS property_timezone,
+                        MAX(r.check_in_date) AS latest_check_in
+                    FROM properties p
+                    LEFT JOIN reservations r
+                        ON r.property_id = p.id
+                       AND r.tenant_id = p.tenant_id
+                    WHERE p.id = :property_id
+                      AND p.tenant_id = :tenant_id
+                    GROUP BY p.timezone
+                    LIMIT 1
+                """)
+
+                property_context_result = await session.execute(
+                    property_context_query,
+                    {"property_id": property_id, "tenant_id": tenant_id},
+                )
+                property_context = property_context_result.fetchone()
+
+                timezone_name = "UTC"
+                latest_check_in = None
+                if property_context:
+                    timezone_name = property_context.property_timezone or "UTC"
+                    latest_check_in = property_context.latest_check_in
+
+                property_tz = _safe_property_timezone(timezone_name)
+
+                if month is None or year is None:
+                    anchor_dt = latest_check_in
+                    if anchor_dt is None:
+                        anchor_dt = datetime.now(timezone.utc)
+                    local_anchor = anchor_dt.astimezone(property_tz)
+                    report_month = local_anchor.month
+                    report_year = local_anchor.year
+                else:
+                    report_month = month
+                    report_year = year
+
+                if report_month < 1 or report_month > 12:
+                    raise ValueError("month must be between 1 and 12")
+
+                period_start_local = datetime(report_year, report_month, 1, tzinfo=property_tz)
+                if report_month == 12:
+                    period_end_local = datetime(report_year + 1, 1, 1, tzinfo=property_tz)
+                else:
+                    period_end_local = datetime(report_year, report_month + 1, 1, tzinfo=property_tz)
+
+                period_start_utc = period_start_local.astimezone(timezone.utc)
+                period_end_utc = period_end_local.astimezone(timezone.utc)
                 
                 query = text("""
                     SELECT 
-                        property_id,
-                        SUM(total_amount) as total_revenue,
+                        COALESCE(SUM(total_amount), 0) as total_revenue,
                         COUNT(*) as reservation_count
                     FROM reservations 
-                    WHERE property_id = :property_id AND tenant_id = :tenant_id
-                    GROUP BY property_id
+                    WHERE property_id = :property_id
+                      AND tenant_id = :tenant_id
+                      AND check_in_date >= :period_start_utc
+                      AND check_in_date < :period_end_utc
                 """)
                 
                 result = await session.execute(query, {
                     "property_id": property_id, 
-                    "tenant_id": tenant_id
+                    "tenant_id": tenant_id,
+                    "period_start_utc": period_start_utc,
+                    "period_end_utc": period_end_utc,
                 })
                 row = result.fetchone()
                 
@@ -71,7 +141,10 @@ async def calculate_total_revenue(property_id: str, tenant_id: str) -> Dict[str,
                         "tenant_id": tenant_id,
                         "total": str(total_revenue),
                         "currency": "USD", 
-                        "count": row.reservation_count
+                        "count": row.reservation_count,
+                        "month": report_month,
+                        "year": report_year,
+                        "timezone": str(property_tz),
                     }
                 else:
                     # No reservations found for this property
@@ -80,7 +153,10 @@ async def calculate_total_revenue(property_id: str, tenant_id: str) -> Dict[str,
                         "tenant_id": tenant_id,
                         "total": "0.00",
                         "currency": "USD",
-                        "count": 0
+                        "count": 0,
+                        "month": report_month,
+                        "year": report_year,
+                        "timezone": str(property_tz),
                     }
         else:
             raise Exception("Database pool not available")
@@ -91,19 +167,32 @@ async def calculate_total_revenue(property_id: str, tenant_id: str) -> Dict[str,
         # Create property-specific mock data for testing when DB is unavailable
         # This ensures each property shows different figures
         mock_data = {
-            'prop-001': {'total': '1000.00', 'count': 3},
-            'prop-002': {'total': '4975.50', 'count': 4}, 
-            'prop-003': {'total': '6100.50', 'count': 2},
-            'prop-004': {'total': '1776.50', 'count': 4},
-            'prop-005': {'total': '3256.00', 'count': 3}
+            'tenant-a': {
+                'prop-001': {'total': '1000.00', 'count': 3},
+                'prop-002': {'total': '4975.50', 'count': 4},
+                'prop-003': {'total': '6100.50', 'count': 2},
+            },
+            'tenant-b': {
+                'prop-001': {'total': '720.00', 'count': 2},
+                'prop-004': {'total': '1776.50', 'count': 4},
+                'prop-005': {'total': '3256.00', 'count': 3},
+            },
         }
         
-        mock_property_data = mock_data.get(property_id, {'total': '0.00', 'count': 0})
+        mock_property_data = (
+            mock_data.get(tenant_id, {}).get(property_id, {'total': '0.00', 'count': 0})
+        )
+
+        report_month = month if month is not None else 3
+        report_year = year if year is not None else 2024
         
         return {
             "property_id": property_id,
             "tenant_id": tenant_id, 
             "total": mock_property_data['total'],
             "currency": "USD",
-            "count": mock_property_data['count']
+            "count": mock_property_data['count'],
+            "month": report_month,
+            "year": report_year,
+            "timezone": "UTC",
         }
